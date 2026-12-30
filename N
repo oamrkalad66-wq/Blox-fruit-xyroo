@@ -1,0 +1,689 @@
+--[[ EspAim v2 - ESP + aim assist for standard Humanoid characters (Roblox, Delta executor)
+     Coordinates: Roblox world space, Y up, studs. Screen values are viewport pixels (no GUI inset).
+     Nothing here is game-specific: no offsets, only public Roblox API. Executor features
+     (Drawing, mousemoverel, writefile, gethui) are feature-detected, never assumed. ]]
+
+local env = (getgenv and getgenv()) or _G
+if env.__EspAim and env.__EspAim.Unload then pcall(env.__EspAim.Unload) end
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+local CoreGui          = game:GetService("CoreGui")
+local StarterGui       = game:GetService("StarterGui")
+local HttpService      = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+---------------------------------------------------------------- config
+local Config = {
+    ESP = {
+        Enabled = true, Box = true, Name = true, Health = true, Distance = true,
+        Tracer = false, Skeleton = false, Chams = true, TeamCheck = true,
+        MaxDistance = 1500,         -- studs
+        TextSize = 13,
+        TracerOrigin = "Bottom",    -- Bottom | Center | Mouse
+    },
+    Aim = {
+        Enabled = false,
+        Mode = "Camera",            -- Camera | Mouse (Mouse needs mousemoverel, else falls back to Camera)
+        Key = "MouseButton2",       -- hold to aim; any UserInputType or KeyCode name
+        TeamCheck = true, WallCheck = true, Sticky = true, ShowFov = true,
+        Fov = 150,                  -- pixels from FOV center (screen center, or cursor in Mouse mode)
+        Smoothing = 0.25,           -- 0.01..1, frame-rate independent, lower = slower (uncalibrated)
+        MaxDistance = 1000,         -- studs
+        AimPart = "Head",           -- Head | Torso | Root
+        Prediction = 0,             -- projectile speed in studs/s; 0 = hitscan, no lead (uncalibrated)
+        MouseScale = 1,             -- scales mousemoverel deltas (uncalibrated, game sensitivity differs)
+    },
+    Misc = {
+        MenuKey = "RightShift",
+        InsetY = 0,                 -- added to Drawing Y positions; set to ~36 if boxes sit too high
+    },
+}
+
+local Theme = {
+    Enemy    = Color3.fromRGB(255, 70, 70),
+    Friendly = Color3.fromRGB(70, 255, 110),
+    Target   = Color3.fromRGB(255, 220, 60),
+}
+
+---------------------------------------------------------------- capabilities
+local function removeDrawing(d)
+    if not pcall(function() d:Remove() end) then pcall(function() d:Destroy() end) end
+end
+
+local HAS_DRAWING = false
+if Drawing and type(Drawing.new) == "function" then
+    local ok, d = pcall(Drawing.new, "Line")
+    if ok and d then HAS_DRAWING = true removeDrawing(d) end
+end
+local HAS_MOUSEMOVE = type(mousemoverel) == "function"
+local HAS_FS = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local CONFIG_FILE = "EspAim_v2.json"
+
+---------------------------------------------------------------- state and cleanup
+local connections, alive = {}, true
+local function track(c) connections[#connections + 1] = c return c end
+
+local dirty = false
+local function markDirty() dirty = true end
+
+local function saveConfig()
+    if not HAS_FS then return end
+    local data = {}
+    for sec, t in pairs(Config) do
+        data[sec] = {}
+        for k, v in pairs(t) do
+            local tv = type(v)
+            if tv == "boolean" or tv == "number" or tv == "string" then data[sec][k] = v end
+        end
+    end
+    pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(data)) end)
+end
+
+local function loadConfig()
+    if not HAS_FS then return end
+    local ok, raw = pcall(function() if isfile(CONFIG_FILE) then return readfile(CONFIG_FILE) end end)
+    if not ok or not raw then return end
+    local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 or type(data) ~= "table" then return end
+    for sec, t in pairs(data) do
+        if type(t) == "table" and Config[sec] then
+            for k, v in pairs(t) do
+                if Config[sec][k] ~= nil and type(Config[sec][k]) == type(v) then Config[sec][k] = v end
+            end
+        end
+    end
+end
+loadConfig()
+
+local function getContainer()
+    local ok, ui = pcall(function() return gethui and gethui() end)
+    if ok and typeof(ui) == "Instance" then return ui end
+    if pcall(function() return CoreGui:GetChildren() end) then return CoreGui end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function mk(class, props, parent)
+    local i = Instance.new(class)
+    for k, v in pairs(props) do i[k] = v end
+    i.Parent = parent
+    return i
+end
+
+local container = getContainer()
+local gui = mk("ScreenGui", { Name = "EspAim", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 }, container)
+local chamFolder = mk("Folder", { Name = "EspAimChams" }, container)
+
+local drawings = {}
+local function newDrawing(class, props)
+    local d = Drawing.new(class)
+    for k, v in pairs(props) do d[k] = v end
+    drawings[d] = true
+    return d
+end
+
+---------------------------------------------------------------- input helpers
+local function matchesKey(input, name)
+    if input.UserInputType.Name == name then return true end
+    return input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode.Name == name
+end
+
+local holding, touchHold, activeDrag = false, false, nil
+
+---------------------------------------------------------------- player tracking
+local entries = {}
+
+local function destroyEntry(e)
+    if e.Draw then
+        for k, v in pairs(e.Draw) do
+            if k == "Bones" then
+                for _, l in ipairs(v) do drawings[l] = nil removeDrawing(l) end
+            else
+                drawings[v] = nil removeDrawing(v)
+            end
+        end
+        e.Draw = nil
+    end
+    if e.Highlight then e.Highlight:Destroy() e.Highlight = nil end
+end
+
+local function ensureDraw(e)
+    if e.Draw then return e.Draw end
+    if not HAS_DRAWING then return nil end
+    local D = {}
+    D.BoxOut  = newDrawing("Square", { Thickness = 3, Color = Color3.new(0, 0, 0), Filled = false, Visible = false })
+    D.Box     = newDrawing("Square", { Thickness = 1, Filled = false, Visible = false })
+    D.Name    = newDrawing("Text",   { Center = true, Outline = true, Visible = false })
+    D.Info    = newDrawing("Text",   { Center = true, Outline = true, Visible = false })
+    D.HpBack  = newDrawing("Line",   { Thickness = 4, Color = Color3.new(0, 0, 0), Visible = false })
+    D.Hp      = newDrawing("Line",   { Thickness = 2, Visible = false })
+    D.Tracer  = newDrawing("Line",   { Thickness = 1, Visible = false })
+    D.Bones   = {}
+    e.Draw = D
+    return D
+end
+
+local function hideEntry(e)
+    local D = e.Draw
+    if D then
+        for k, v in pairs(D) do if k ~= "Bones" then v.Visible = false end end
+        for _, l in ipairs(D.Bones) do l.Visible = false end
+    end
+    if e.Highlight then e.Highlight.Enabled = false end
+end
+
+local function addPlayer(p)
+    if p == LocalPlayer or entries[p] then return end
+    entries[p] = { Player = p, Seen = 0 }
+end
+local function removePlayer(p)
+    local e = entries[p]
+    if e then destroyEntry(e) entries[p] = nil end
+end
+for _, p in ipairs(Players:GetPlayers()) do addPlayer(p) end
+track(Players.PlayerAdded:Connect(addPlayer))
+track(Players.PlayerRemoving:Connect(removePlayer))
+
+local function isFriendly(p)
+    local a, b = LocalPlayer.Team, p.Team
+    if a == nil or b == nil then return false end
+    return a == b
+end
+
+-- One snapshot per frame; ESP and aim both read it so they agree on who is alive and valid.
+local function buildSnapshot(camera, frameId)
+    local list, n = {}, 0
+    local camPos = camera.CFrame.Position
+    for player, entry in pairs(entries) do
+        local char = player.Character
+        if char and char.Parent then
+            local hum  = char:FindFirstChildOfClass("Humanoid")
+            local root = char:FindFirstChild("HumanoidRootPart")
+            local head = char:FindFirstChild("Head")
+            if hum and root and head and hum.Health > 0 and root:IsA("BasePart") and head:IsA("BasePart") then
+                local pos = root.Position
+                if pos.X == pos.X and pos.Y == pos.Y and pos.Z == pos.Z then -- reject NaN
+                    n += 1
+                    entry.Seen = frameId
+                    list[n] = {
+                        Player = player, Entry = entry, Char = char, Hum = hum, Root = root, Head = head,
+                        Dist = (pos - camPos).Magnitude, Friendly = isFriendly(player),
+                    }
+                end
+            end
+        end
+    end
+    return list
+end
+
+---------------------------------------------------------------- ESP
+local BONES_R15 = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local BONES_R6 = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+
+local function updateChams(s, show, color)
+    local e = s.Entry
+    if show and Config.ESP.Chams then
+        if not e.Highlight then
+            e.Highlight = mk("Highlight", {
+                DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+                FillTransparency = 0.6, OutlineTransparency = 0,
+            }, chamFolder)
+        end
+        local hl = e.Highlight
+        if hl.Adornee ~= s.Char then hl.Adornee = s.Char end
+        hl.FillColor, hl.OutlineColor, hl.Enabled = color, color, true
+    elseif e.Highlight then
+        e.Highlight.Enabled = false
+    end
+end
+
+local function drawESP(s, camera, color)
+    local cfg = Config.ESP
+    local D = ensureDraw(s.Entry)
+    if not D then return end
+    local inset = Config.Misc.InsetY
+
+    local top = camera:WorldToViewportPoint(s.Head.Position + Vector3.new(0, s.Head.Size.Y * 0.5 + 0.15, 0))
+    local feet = (s.Hum.RigType == Enum.HumanoidRigType.R15) and (s.Hum.HipHeight + s.Root.Size.Y * 0.5) or 3
+    local bot = camera:WorldToViewportPoint(s.Root.Position - Vector3.new(0, feet, 0))
+    if top.Z <= 0 or bot.Z <= 0 then hideEntry(s.Entry) return end
+    local h = bot.Y - top.Y
+    if h < 2 then hideEntry(s.Entry) return end
+    local w = h * 0.55
+    local cx = (top.X + bot.X) * 0.5
+    local x0, y0 = cx - w * 0.5, top.Y + inset
+
+    D.BoxOut.Position, D.BoxOut.Size, D.BoxOut.Visible = Vector2.new(x0, y0), Vector2.new(w, h), cfg.Box
+    D.Box.Position, D.Box.Size, D.Box.Color, D.Box.Visible = Vector2.new(x0, y0), Vector2.new(w, h), color, cfg.Box
+
+    D.Name.Size, D.Name.Color = cfg.TextSize, color
+    D.Name.Text = s.Player.DisplayName
+    D.Name.Position = Vector2.new(cx, y0 - cfg.TextSize - 3)
+    D.Name.Visible = cfg.Name
+
+    D.Info.Size, D.Info.Color = cfg.TextSize, Color3.new(1, 1, 1)
+    D.Info.Text = ("%d studs"):format(math.floor(s.Dist))
+    D.Info.Position = Vector2.new(cx, y0 + h + 2)
+    D.Info.Visible = cfg.Distance
+
+    local frac = math.clamp(s.Hum.Health / math.max(s.Hum.MaxHealth, 1), 0, 1)
+    local hx = x0 - 5
+    D.HpBack.From, D.HpBack.To, D.HpBack.Visible = Vector2.new(hx, y0 + h + 1), Vector2.new(hx, y0 - 1), cfg.Health
+    D.Hp.From, D.Hp.To = Vector2.new(hx, y0 + h), Vector2.new(hx, y0 + h - h * frac)
+    D.Hp.Color, D.Hp.Visible = Color3.new(1 - frac, frac, 0.15), cfg.Health
+
+    if cfg.Tracer then
+        local vp = camera.ViewportSize
+        local from
+        if cfg.TracerOrigin == "Center" then from = vp * 0.5
+        elseif cfg.TracerOrigin == "Mouse" then from = UserInputService:GetMouseLocation()
+        else from = Vector2.new(vp.X * 0.5, vp.Y) end
+        D.Tracer.From, D.Tracer.To = from, Vector2.new(cx, y0 + h)
+        D.Tracer.Color, D.Tracer.Visible = color, true
+    else
+        D.Tracer.Visible = false
+    end
+
+    if cfg.Skeleton then
+        local set = (s.Hum.RigType == Enum.HumanoidRigType.R15) and BONES_R15 or BONES_R6
+        for i, pair in ipairs(set) do
+            local line = D.Bones[i]
+            if not line then
+                line = newDrawing("Line", { Thickness = 1, Visible = false })
+                D.Bones[i] = line
+            end
+            local a, b = s.Char:FindFirstChild(pair[1]), s.Char:FindFirstChild(pair[2])
+            if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+                local pa = camera:WorldToViewportPoint(a.Position)
+                local pb = camera:WorldToViewportPoint(b.Position)
+                if pa.Z > 0 and pb.Z > 0 then
+                    line.From, line.To = Vector2.new(pa.X, pa.Y + inset), Vector2.new(pb.X, pb.Y + inset)
+                    line.Color, line.Visible = color, true
+                else
+                    line.Visible = false
+                end
+            else
+                line.Visible = false
+            end
+        end
+        for i = #set + 1, #D.Bones do D.Bones[i].Visible = false end
+    else
+        for _, l in ipairs(D.Bones) do l.Visible = false end
+    end
+end
+
+---------------------------------------------------------------- aim
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+pcall(function() rayParams.RespectCanCollide = true end)
+
+-- Skips nearly invisible parts (up to 4 hops) so glass-like decor does not block the check.
+local function lineOfSight(origin, targetPos, ignoreA, ignoreB)
+    local filter = {}
+    if ignoreA then filter[#filter + 1] = ignoreA end
+    if ignoreB then filter[#filter + 1] = ignoreB end
+    for _ = 1, 4 do
+        rayParams.FilterDescendantsInstances = filter
+        local result = Workspace:Raycast(origin, targetPos - origin, rayParams)
+        if not result then return true end
+        local inst = result.Instance
+        if inst:IsA("BasePart") and inst.Transparency >= 0.9 and not inst:IsA("Terrain") then
+            filter[#filter + 1] = inst
+            origin = result.Position
+        else
+            return false
+        end
+    end
+    return false
+end
+
+local function aimPartOf(s)
+    local which = Config.Aim.AimPart
+    if which == "Torso" then
+        return s.Char:FindFirstChild("UpperTorso") or s.Char:FindFirstChild("Torso") or s.Root
+    elseif which == "Root" then
+        return s.Root
+    end
+    return s.Head
+end
+
+local aim = { Target = nil, Sticky = nil, RemX = 0, RemY = 0 }
+
+local function evaluate(s, camera, center, fovLimit)
+    local cfg = Config.Aim
+    if cfg.TeamCheck and s.Friendly then return end
+    if s.Dist > cfg.MaxDistance then return end
+    local part = aimPartOf(s)
+    if not part or not part:IsA("BasePart") then return end
+    local pos = part.Position
+    if cfg.Prediction > 0 then
+        pos = pos + s.Root.AssemblyLinearVelocity * math.min(s.Dist / cfg.Prediction, 0.5)
+    end
+    local sp = camera:WorldToViewportPoint(pos)
+    if sp.Z <= 0 then return end
+    local v2 = Vector2.new(sp.X, sp.Y)
+    local score = (v2 - center).Magnitude
+    if score > fovLimit then return end
+    if cfg.WallCheck and not lineOfSight(camera.CFrame.Position, pos, LocalPlayer.Character, s.Char) then return end
+    return part, pos, v2, score
+end
+
+local fovFrame = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, Visible = false }, gui)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fovFrame)
+mk("UIStroke", { Thickness = 1.5, Color = Color3.new(1, 1, 1), Transparency = 0.3 }, fovFrame)
+
+local function aimStep(camera, snap, dt)
+    local cfg = Config.Aim
+    aim.Target = nil
+    local useMouse = cfg.Mode == "Mouse" and HAS_MOUSEMOVE
+    local center = useMouse and UserInputService:GetMouseLocation() or (camera.ViewportSize * 0.5)
+    fovFrame.Visible = cfg.Enabled and cfg.ShowFov
+    fovFrame.Size = UDim2.fromOffset(cfg.Fov * 2, cfg.Fov * 2)
+    fovFrame.Position = UDim2.fromOffset(center.X, center.Y)
+
+    local active = cfg.Enabled and (holding or touchHold)
+    if not active or UserInputService:GetFocusedTextBox() then
+        aim.Sticky, aim.RemX, aim.RemY = nil, 0, 0
+        return
+    end
+
+    local bestS, bestPos, bestScreen, bestScore
+    if cfg.Sticky and aim.Sticky then
+        for _, s in ipairs(snap) do
+            if s.Player == aim.Sticky then
+                local part, pos, sp, score = evaluate(s, camera, center, cfg.Fov * 1.5)
+                if part then bestS, bestPos, bestScreen, bestScore = s, pos, sp, score end
+                break
+            end
+        end
+    end
+    if not bestS then
+        for _, s in ipairs(snap) do
+            local part, pos, sp, score = evaluate(s, camera, center, cfg.Fov)
+            if part and (not bestScore or score < bestScore) then
+                bestS, bestPos, bestScreen, bestScore = s, pos, sp, score
+            end
+        end
+    end
+    if not bestS then
+        aim.Sticky, aim.RemX, aim.RemY = nil, 0, 0
+        return
+    end
+
+    aim.Sticky, aim.Target = bestS.Player, bestS.Player
+    local a = 1 - (1 - math.clamp(cfg.Smoothing, 0.01, 1)) ^ (math.clamp(dt, 0, 0.1) * 60)
+    if useMouse then
+        local d = bestScreen - center
+        local mx = d.X * a * cfg.MouseScale + aim.RemX
+        local my = d.Y * a * cfg.MouseScale + aim.RemY
+        local ix = mx >= 0 and math.floor(mx) or math.ceil(mx)
+        local iy = my >= 0 and math.floor(my) or math.ceil(my)
+        aim.RemX, aim.RemY = mx - ix, my - iy
+        if ix ~= 0 or iy ~= 0 then mousemoverel(ix, iy) end
+    else
+        camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camera.CFrame.Position, bestPos), a)
+    end
+end
+
+---------------------------------------------------------------- render loop
+local frameId, errored = 0, false
+
+local function step(dt)
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+    frameId += 1
+    local snap = buildSnapshot(camera, frameId)
+    aimStep(camera, snap, dt)
+
+    local cfg = Config.ESP
+    for _, s in ipairs(snap) do
+        local show = cfg.Enabled and s.Dist <= cfg.MaxDistance and not (cfg.TeamCheck and s.Friendly)
+        local color = (aim.Target == s.Player) and Theme.Target or (s.Friendly and Theme.Friendly or Theme.Enemy)
+        updateChams(s, show, color)
+        if show then drawESP(s, camera, color) else hideEntry(s.Entry) end
+        if show and not cfg.Chams and s.Entry.Highlight then s.Entry.Highlight.Enabled = false end
+    end
+    for _, e in pairs(entries) do
+        if e.Seen ~= frameId then hideEntry(e) end
+    end
+end
+
+RunService:BindToRenderStep("EspAim", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    local ok, err = pcall(step, dt)
+    if not ok and not errored then
+        errored = true
+        warn("[EspAim] frame error: " .. tostring(err))
+    end
+end)
+
+---------------------------------------------------------------- menu
+local UI = {
+    bg = Color3.fromRGB(24, 26, 32), bar = Color3.fromRGB(36, 40, 50), row = Color3.fromRGB(40, 44, 54),
+    on = Color3.fromRGB(38, 110, 170), accent = Color3.fromRGB(90, 180, 255), text = Color3.new(1, 1, 1),
+}
+
+local win = mk("Frame", {
+    Size = UDim2.fromOffset(250, 400), Position = UDim2.fromOffset(20, 70),
+    BackgroundColor3 = UI.bg, BorderSizePixel = 0,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
+local title = mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = UI.bar, BorderSizePixel = 0,
+    Text = "  EspAim v2   (" .. Config.Misc.MenuKey .. " hides)", TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.text,
+}, win)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, title)
+local list = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 1, -32), BackgroundTransparency = 1,
+    BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, win)
+mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 8) }, list)
+
+local function isPointer(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+track(title.InputBegan:Connect(function(input)
+    if isPointer(input) then
+        local startPos, startWin = input.Position, win.Position
+        activeDrag = function(i)
+            local d = i.Position - startPos
+            win.Position = UDim2.new(startWin.X.Scale, startWin.X.Offset + d.X, startWin.Y.Scale, startWin.Y.Offset + d.Y)
+        end
+    end
+end))
+
+local function addHeader(text)
+    mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = text,
+        TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.accent,
+    }, list)
+end
+
+local function addNote(text)
+    mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = text, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Color3.fromRGB(170, 175, 185),
+    }, list)
+end
+
+local function rowButton()
+    local b = mk("TextButton", {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = UI.row, BorderSizePixel = 0,
+        Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = UI.text,
+    }, list)
+    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+    return b
+end
+
+local function addToggle(label, tbl, key)
+    local b = rowButton()
+    local function refresh()
+        b.Text = label .. ": " .. (tbl[key] and "ON" or "OFF")
+        b.BackgroundColor3 = tbl[key] and UI.on or UI.row
+    end
+    refresh()
+    track(b.MouseButton1Click:Connect(function() tbl[key] = not tbl[key] refresh() markDirty() end))
+end
+
+local function addCycle(label, tbl, key, options)
+    local b = rowButton()
+    local function refresh() b.Text = label .. ": " .. tostring(tbl[key]) end
+    refresh()
+    track(b.MouseButton1Click:Connect(function()
+        local idx = table.find(options, tbl[key]) or 0
+        tbl[key] = options[idx % #options + 1]
+        refresh() markDirty()
+    end))
+end
+
+local function addSlider(label, tbl, key, min, max, step)
+    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = UI.row, BorderSizePixel = 0 }, list)
+    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, row)
+    local txt = mk("TextLabel", {
+        Size = UDim2.new(1, -8, 0, 18), Position = UDim2.fromOffset(6, 2), BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = UI.text,
+    }, row)
+    local bar = mk("Frame", {
+        Size = UDim2.new(1, -12, 0, 6), Position = UDim2.new(0, 6, 0, 26),
+        BackgroundColor3 = Color3.fromRGB(20, 22, 28), BorderSizePixel = 0,
+    }, row)
+    local fill = mk("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = UI.accent, BorderSizePixel = 0 }, bar)
+    local function set(v)
+        v = math.clamp(math.round(v / step) * step, min, max)
+        v = tonumber(("%.4f"):format(v))
+        tbl[key] = v
+        fill.Size = UDim2.fromScale((v - min) / (max - min), 1)
+        txt.Text = label .. ": " .. tostring(v)
+    end
+    set(tbl[key])
+    local function fromInput(input)
+        local rel = (input.Position.X - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1)
+        set(min + (max - min) * math.clamp(rel, 0, 1))
+        markDirty()
+    end
+    track(row.InputBegan:Connect(function(input)
+        if isPointer(input) then fromInput(input) activeDrag = fromInput end
+    end))
+end
+
+addNote("Drawing: " .. (HAS_DRAWING and "yes" or "NO (only chams work)")
+    .. " | mousemoverel: " .. (HAS_MOUSEMOVE and "yes" or "no")
+    .. " | save: " .. (HAS_FS and "yes" or "no"))
+
+addHeader("ESP")
+addToggle("ESP", Config.ESP, "Enabled")
+addToggle("Box", Config.ESP, "Box")
+addToggle("Name", Config.ESP, "Name")
+addToggle("Health bar", Config.ESP, "Health")
+addToggle("Distance", Config.ESP, "Distance")
+addToggle("Tracer", Config.ESP, "Tracer")
+addCycle("Tracer from", Config.ESP, "TracerOrigin", { "Bottom", "Center", "Mouse" })
+addToggle("Skeleton", Config.ESP, "Skeleton")
+addToggle("Chams", Config.ESP, "Chams")
+addToggle("Hide teammates", Config.ESP, "TeamCheck")
+addSlider("Max distance", Config.ESP, "MaxDistance", 100, 5000, 50)
+addSlider("Text size", Config.ESP, "TextSize", 10, 20, 1)
+
+addHeader("Aim")
+addToggle("Aim assist", Config.Aim, "Enabled")
+addCycle("Mode", Config.Aim, "Mode", { "Camera", "Mouse" })
+addCycle("Hold key", Config.Aim, "Key", { "MouseButton2", "MouseButton1", "E", "Q", "LeftShift", "LeftAlt" })
+addCycle("Aim part", Config.Aim, "AimPart", { "Head", "Torso", "Root" })
+addToggle("Skip teammates", Config.Aim, "TeamCheck")
+addToggle("Wall check", Config.Aim, "WallCheck")
+addToggle("Sticky target", Config.Aim, "Sticky")
+addToggle("Show FOV circle", Config.Aim, "ShowFov")
+addSlider("FOV radius (px)", Config.Aim, "Fov", 20, 600, 5)
+addSlider("Smoothing", Config.Aim, "Smoothing", 0.01, 1, 0.01)
+addSlider("Max distance", Config.Aim, "MaxDistance", 50, 3000, 50)
+addSlider("Projectile speed (0=off)", Config.Aim, "Prediction", 0, 1000, 10)
+addSlider("Mouse scale", Config.Aim, "MouseScale", 0.1, 3, 0.05)
+addNote("Smoothing, mouse scale and projectile speed are uncalibrated. Tune per game.")
+
+---------------------------------------------------------------- touch buttons
+if UserInputService.TouchEnabled then
+    local function touchButton(text, x)
+        local b = mk("TextButton", {
+            Size = UDim2.fromOffset(64, 40), Position = UDim2.new(1, x, 0, 56),
+            BackgroundColor3 = UI.bar, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+            Text = text, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.text,
+        }, gui)
+        mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+        return b
+    end
+    local menuBtn = touchButton("MENU", -144)
+    local aimBtn = touchButton("AIM", -74)
+    track(menuBtn.MouseButton1Click:Connect(function() win.Visible = not win.Visible end))
+    track(aimBtn.InputBegan:Connect(function(i) if isPointer(i) then touchHold = true end end))
+    track(aimBtn.InputEnded:Connect(function(i) if isPointer(i) then touchHold = false end end))
+end
+
+---------------------------------------------------------------- input
+track(UserInputService.InputBegan:Connect(function(input, gp)
+    if UserInputService:GetFocusedTextBox() then return end
+    if not gp and matchesKey(input, Config.Misc.MenuKey) then win.Visible = not win.Visible end
+    if matchesKey(input, Config.Aim.Key) then holding = true end
+end))
+track(UserInputService.InputEnded:Connect(function(input)
+    if isPointer(input) then activeDrag = nil end
+    if matchesKey(input, Config.Aim.Key) then holding = false end
+end))
+track(UserInputService.InputChanged:Connect(function(input)
+    if activeDrag and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        activeDrag(input)
+    end
+end))
+track(UserInputService.WindowFocusReleased:Connect(function() holding, touchHold, activeDrag = false, false, nil end))
+
+---------------------------------------------------------------- autosave
+task.spawn(function()
+    while alive do
+        task.wait(2)
+        if dirty then dirty = false saveConfig() end
+    end
+end)
+
+---------------------------------------------------------------- unload
+local function Unload()
+    if not alive then return end
+    alive = false
+    pcall(function() RunService:UnbindFromRenderStep("EspAim") end)
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    table.clear(connections)
+    for _, e in pairs(entries) do destroyEntry(e) end
+    table.clear(entries)
+    for d in pairs(drawings) do removeDrawing(d) end
+    table.clear(drawings)
+    if dirty then saveConfig() end
+    gui:Destroy()
+    chamFolder:Destroy()
+    env.__EspAim = nil
+end
+env.__EspAim = { Unload = Unload, Config = Config }
+
+pcall(function()
+    StarterGui:SetCore("SendNotification", {
+        Title = "EspAim v2",
+        Text = "Loaded. Drawing: " .. tostring(HAS_DRAWING) .. ", mousemoverel: " .. tostring(HAS_MOUSEMOVE),
+        Duration = 6,
+    })
+end)
