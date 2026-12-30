@@ -1,4 +1,4 @@
---[[ EspAim v3 - ESP + aim assist for standard Humanoid characters (Roblox, Delta executor)
+--[[ EspAim v4 - ESP + aim assist for standard Humanoid characters (Roblox, Delta executor)
      Coordinates: Roblox world space, Y up, studs. Screen values are viewport pixels (no GUI inset).
      Nothing here is game-specific: no offsets, only public Roblox API. Executor features
      (Drawing, mousemoverel, writefile, gethui) are feature-detected, never assumed. ]]
@@ -41,6 +41,8 @@ local Config = {
     Misc = {
         MenuKey = "RightShift",
         Accent = "Blue",         -- Blue | Purple | Pink | Green | Orange
+        Targets = "Both",        -- Players | NPCs | Both (NPC = any Humanoid that is not a player)
+        MaxNpcs = 40,            -- nearest NPCs processed per frame
         InsetY = 0,                 -- added to Drawing Y positions; set to ~36 if boxes sit too high
     },
 }
@@ -102,6 +104,7 @@ end
 loadConfig()
 
 local function getContainer()
+    if env.EspAimUiParent == "PlayerGui" then return LocalPlayer:WaitForChild("PlayerGui") end
     local ok, ui = pcall(function() return gethui and gethui() end)
     if ok and typeof(ui) == "Instance" then return ui end
     if pcall(function() return CoreGui:GetChildren() end) then return CoreGui end
@@ -189,6 +192,32 @@ for _, p in ipairs(Players:GetPlayers()) do addPlayer(p) end
 track(Players.PlayerAdded:Connect(addPlayer))
 track(Players.PlayerRemoving:Connect(removePlayer))
 
+local npcEntries = {}
+local function tryAddNpc(inst)
+    if not inst:IsA("Humanoid") then return end
+    local model = inst.Parent
+    if not model or not model:IsA("Model") or npcEntries[model] then return end
+    if Players:GetPlayerFromCharacter(model) then return end
+    npcEntries[model] = { Player = { DisplayName = model.Name, IsNPC = true }, Model = model, Seen = 0 }
+end
+local function removeNpc(inst)
+    if not inst:IsA("Humanoid") then return end
+    local model = inst.Parent
+    local e = model and npcEntries[model]
+    if e then destroyEntry(e) npcEntries[model] = nil end
+end
+track(Workspace.DescendantAdded:Connect(tryAddNpc))
+track(Workspace.DescendantRemoving:Connect(removeNpc))
+task.spawn(function()
+    local n = 0
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if not alive then return end
+        tryAddNpc(d)
+        n += 1
+        if n % 3000 == 0 then task.wait() end
+    end
+end)
+
 local function isFriendly(p)
     local a, b = LocalPlayer.Team, p.Team
     if a == nil or b == nil then return false end
@@ -199,23 +228,46 @@ end
 local function buildSnapshot(camera, frameId)
     local list, n = {}, 0
     local camPos = camera.CFrame.Position
-    for player, entry in pairs(entries) do
-        local char = player.Character
-        if char and char.Parent then
-            local hum  = char:FindFirstChildOfClass("Humanoid")
-            local root = char:FindFirstChild("HumanoidRootPart")
-            local head = char:FindFirstChild("Head")
-            if hum and root and head and hum.Health > 0 and root:IsA("BasePart") and head:IsA("BasePart") then
-                local pos = root.Position
-                if pos.X == pos.X and pos.Y == pos.Y and pos.Z == pos.Z then -- reject NaN
-                    n += 1
-                    entry.Seen = frameId
-                    list[n] = {
-                        Player = player, Entry = entry, Char = char, Hum = hum, Root = root, Head = head,
-                        Dist = (pos - camPos).Magnitude, Friendly = isFriendly(player),
-                    }
-                end
+    local mode = Config.Misc.Targets
+
+    local function consider(entry, char, playerLike, friendly, isNpc)
+        if not char or not char.Parent then return nil end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local root = char:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not hum or not root or not root:IsA("BasePart") or hum.Health <= 0 then return nil end
+        local head = char:FindFirstChild("Head")
+        if not head or not head:IsA("BasePart") then head = root end
+        local pos = root.Position
+        if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then return nil end -- reject NaN
+        return {
+            Player = playerLike, Entry = entry, Char = char, Hum = hum, Root = root, Head = head,
+            Dist = (pos - camPos).Magnitude, Friendly = friendly, IsNpc = isNpc,
+        }
+    end
+
+    if mode ~= "NPCs" then
+        for player, entry in pairs(entries) do
+            local s = consider(entry, player.Character, player, isFriendly(player), false)
+            if s then n += 1 entry.Seen = frameId list[n] = s end
+        end
+    end
+    if mode ~= "Players" then
+        local npcs, m = {}, 0
+        for model, entry in pairs(npcEntries) do
+            if Players:GetPlayerFromCharacter(model) then
+                destroyEntry(entry)
+                npcEntries[model] = nil
+            else
+                local s = consider(entry, model, entry.Player, false, true)
+                if s then m += 1 npcs[m] = s end
             end
+        end
+        local cap = Config.Misc.MaxNpcs
+        if m > cap then table.sort(npcs, function(x, y) return x.Dist < y.Dist end) end
+        for i = 1, math.min(m, cap) do
+            n += 1
+            npcs[i].Entry.Seen = frameId
+            list[n] = npcs[i]
         end
     end
     return list
@@ -459,6 +511,9 @@ local function step(dt)
         if show and not cfg.Chams and s.Entry.Highlight then s.Entry.Highlight.Enabled = false end
     end
     for _, e in pairs(entries) do
+        if e.Seen ~= frameId then hideEntry(e) end
+    end
+    for _, e in pairs(npcEntries) do
         if e.Seen ~= frameId then hideEntry(e) end
     end
 end
@@ -743,6 +798,8 @@ list = tabs.Settings.Page
 addNote("Drawing: " .. (HAS_DRAWING and "yes" or "NO (only chams work)")
     .. "\nmousemoverel: " .. (HAS_MOUSEMOVE and "yes" or "no")
     .. "\nSave file: " .. (HAS_FS and "yes" or "no"), 44)
+addCycle("Targets", Config.Misc, "Targets", { "Players", "NPCs", "Both" })
+addSlider("Max NPCs per frame", Config.Misc, "MaxNpcs", 5, 150, 5)
 addCycle("Accent color", Config.Misc, "Accent", ACCENT_NAMES, applyAccent)
 addCycle("Menu key", Config.Misc, "MenuKey", { "RightShift", "Insert", "RightControl", "Delete", "M" })
 addSlider("Drawing Y offset", Config.Misc, "InsetY", 0, 60, 1)
@@ -775,6 +832,7 @@ local function chip(text)
 end
 local aimChip, aimStroke = chip("AIM  OFF")
 local espChip, espStroke = chip("ESP  ON")
+local tgtChip = chip("TARGETS  " .. Config.Misc.Targets)
 local menuChip = chip("MENU")
 
 track(aimChip.MouseButton1Click:Connect(function()
@@ -784,6 +842,12 @@ track(espChip.MouseButton1Click:Connect(function()
     Config.ESP.Enabled = not Config.ESP.Enabled refreshAll() markDirty()
 end))
 track(menuChip.MouseButton1Click:Connect(function() win.Visible = not win.Visible end))
+track(tgtChip.MouseButton1Click:Connect(function()
+    local opts = { "Players", "NPCs", "Both" }
+    local idx = table.find(opts, Config.Misc.Targets) or 0
+    Config.Misc.Targets = opts[idx % #opts + 1]
+    refreshAll() markDirty()
+end))
 
 track(RunService.RenderStepped:Connect(function()
     local a = Config.Aim
@@ -802,6 +866,8 @@ track(RunService.RenderStepped:Connect(function()
     local etext = Config.ESP.Enabled and "ESP  ON" or "ESP  OFF"
     if espChip.Text ~= etext then espChip.Text = etext end
     espStroke.Color = Config.ESP.Enabled and UI.accent or UI.off
+    local ttext = "TARGETS  " .. Config.Misc.Targets
+    if tgtChip.Text ~= ttext then tgtChip.Text = ttext end
 end))
 
 ---------------------------------------------------------------- touch buttons
@@ -857,6 +923,8 @@ local function Unload()
     table.clear(connections)
     for _, e in pairs(entries) do destroyEntry(e) end
     table.clear(entries)
+    for _, e in pairs(npcEntries) do destroyEntry(e) end
+    table.clear(npcEntries)
     for d in pairs(drawings) do removeDrawing(d) end
     table.clear(drawings)
     if dirty then saveConfig() end
@@ -868,7 +936,7 @@ env.__EspAim = { Unload = Unload, Config = Config }
 
 pcall(function()
     StarterGui:SetCore("SendNotification", {
-        Title = "EspAim v3",
+        Title = "EspAim v4",
         Text = "Loaded. Drawing: " .. tostring(HAS_DRAWING) .. ", mousemoverel: " .. tostring(HAS_MOUSEMOVE),
         Duration = 6,
     })
