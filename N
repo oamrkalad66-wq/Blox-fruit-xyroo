@@ -1,4 +1,4 @@
---[[ EspAim v2 - ESP + aim assist for standard Humanoid characters (Roblox, Delta executor)
+--[[ EspAim v3 - ESP + aim assist for standard Humanoid characters (Roblox, Delta executor)
      Coordinates: Roblox world space, Y up, studs. Screen values are viewport pixels (no GUI inset).
      Nothing here is game-specific: no offsets, only public Roblox API. Executor features
      (Drawing, mousemoverel, writefile, gethui) are feature-detected, never assumed. ]]
@@ -40,6 +40,7 @@ local Config = {
     },
     Misc = {
         MenuKey = "RightShift",
+        Accent = "Blue",         -- Blue | Purple | Pink | Green | Orange
         InsetY = 0,                 -- added to Drawing Y positions; set to ~36 if boxes sit too high
     },
 }
@@ -471,35 +472,79 @@ RunService:BindToRenderStep("EspAim", Enum.RenderPriority.Camera.Value + 1, func
 end)
 
 ---------------------------------------------------------------- menu
-local UI = {
-    bg = Color3.fromRGB(24, 26, 32), bar = Color3.fromRGB(36, 40, 50), row = Color3.fromRGB(40, 44, 54),
-    on = Color3.fromRGB(38, 110, 170), accent = Color3.fromRGB(90, 180, 255), text = Color3.new(1, 1, 1),
-}
+local TweenService = game:GetService("TweenService")
+local function tween(obj, props)
+    TweenService:Create(obj, TweenInfo.new(0.14, Enum.EasingStyle.Quad), props):Play()
+end
 
-local win = mk("Frame", {
-    Size = UDim2.fromOffset(250, 400), Position = UDim2.fromOffset(20, 70),
-    BackgroundColor3 = UI.bg, BorderSizePixel = 0,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
-local title = mk("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = UI.bar, BorderSizePixel = 0,
-    Text = "  EspAim v2   (" .. Config.Misc.MenuKey .. " hides)", TextXAlignment = Enum.TextXAlignment.Left,
-    Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.text,
-}, win)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, title)
-local list = mk("ScrollingFrame", {
-    Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 1, -32), BackgroundTransparency = 1,
-    BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
-}, win)
-mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
-mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 8) }, list)
+local ACCENT_NAMES = { "Blue", "Purple", "Pink", "Green", "Orange" }
+local ACCENTS = {
+    Blue = Color3.fromRGB(90, 170, 255), Purple = Color3.fromRGB(170, 120, 255),
+    Pink = Color3.fromRGB(255, 110, 180), Green = Color3.fromRGB(80, 220, 140),
+    Orange = Color3.fromRGB(255, 160, 70),
+}
+local UI = {
+    bg = Color3.fromRGB(14, 15, 21), bar = Color3.fromRGB(22, 24, 33), row = Color3.fromRGB(29, 32, 43),
+    off = Color3.fromRGB(58, 63, 80), text = Color3.fromRGB(236, 239, 246), sub = Color3.fromRGB(150, 156, 172),
+    accent = ACCENTS[Config.Misc.Accent] or ACCENTS.Blue,
+}
+local themed, refreshers = {}, {}
+local function themeAccent(obj, prop) themed[#themed + 1] = { obj, prop } obj[prop] = UI.accent end
+local function refreshAll() for _, f in ipairs(refreshers) do f() end end
+local function applyAccent(name)
+    UI.accent = ACCENTS[name] or ACCENTS.Blue
+    for _, t in ipairs(themed) do t[1][t[2]] = UI.accent end
+    refreshAll()
+end
 
 local function isPointer(input)
     return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
 end
 
-track(title.InputBegan:Connect(function(input)
+local WIN_W, WIN_H, HEAD_H = 300, 430, 42
+
+-- window
+local win = mk("Frame", {
+    Size = UDim2.fromOffset(WIN_W, WIN_H), Position = UDim2.fromOffset(20, 70),
+    BackgroundColor3 = UI.bg, BorderSizePixel = 0, ClipsDescendants = true,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 12) }, win)
+themeAccent(mk("UIStroke", { Thickness = 1.5, Transparency = 0.35 }, win), "Color")
+
+local header = mk("Frame", { Size = UDim2.new(1, 0, 0, HEAD_H), BackgroundColor3 = UI.bar, BorderSizePixel = 0 }, win)
+local dot = mk("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(14, 17), BorderSizePixel = 0 }, header)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+themeAccent(dot, "BackgroundColor3")
+mk("TextLabel", {
+    Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -110, 1, 0), BackgroundTransparency = 1,
+    Text = "EspAim  v3", TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamBlack,
+    TextSize = 16, TextColor3 = UI.text,
+}, header)
+
+local function headButton(text, x)
+    local b = mk("TextButton", {
+        Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, x, 0.5, -14), BackgroundColor3 = UI.row,
+        BorderSizePixel = 0, Text = text, Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = UI.text,
+    }, header)
+    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+    return b
+end
+local minBtn, closeBtn = headButton("-", -72), headButton("x", -38)
+
+local body = mk("Frame", {
+    Position = UDim2.fromOffset(0, HEAD_H), Size = UDim2.new(1, 0, 1, -HEAD_H), BackgroundTransparency = 1,
+}, win)
+local tabBar = mk("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 }, body)
+local pageHolder = mk("Frame", { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 1, -36), BackgroundTransparency = 1 }, body)
+
+local minimized = false
+track(minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    tween(win, { Size = UDim2.fromOffset(WIN_W, minimized and HEAD_H or WIN_H) })
+end))
+track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
+track(header.InputBegan:Connect(function(input)
     if isPointer(input) then
         local startPos, startWin = input.Position, win.Position
         activeDrag = function(i)
@@ -509,69 +554,132 @@ track(title.InputBegan:Connect(function(input)
     end
 end))
 
-local function addHeader(text)
-    mk("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = text,
-        TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.accent,
-    }, list)
+-- tabs and pages
+local list -- the page that add* functions currently write into
+local tabs = {}
+local function selectTab(name)
+    for n, t in pairs(tabs) do
+        t.Page.Visible = (n == name)
+        t.Line.Visible = (n == name)
+        t.Button.TextColor3 = (n == name) and UI.text or UI.sub
+    end
 end
-
-local function addNote(text)
-    mk("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = text, TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Color3.fromRGB(170, 175, 185),
-    }, list)
+local function makePage()
+    local p = mk("ScrollingFrame", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+    }, pageHolder)
+    mk("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 10) }, p)
+    return p
 end
-
-local function rowButton()
+local TAB_NAMES = { "ESP", "Aim", "Settings" }
+for i, name in ipairs(TAB_NAMES) do
     local b = mk("TextButton", {
-        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = UI.row, BorderSizePixel = 0,
-        Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = UI.text,
+        Size = UDim2.new(1 / 3, 0, 1, 0), Position = UDim2.new((i - 1) / 3, 0, 0, 0), BackgroundTransparency = 1,
+        Text = name, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = UI.sub,
+    }, tabBar)
+    local line = mk("Frame", { Size = UDim2.new(1, -24, 0, 2), Position = UDim2.new(0, 12, 1, -2), BorderSizePixel = 0, Visible = false }, b)
+    themeAccent(line, "BackgroundColor3")
+    tabs[name] = { Button = b, Line = line, Page = makePage() }
+    track(b.MouseButton1Click:Connect(function() selectTab(name) end))
+end
+
+-- row builders
+local function rowBase(h)
+    local r = mk("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundColor3 = UI.row, BorderSizePixel = 0 }, list)
+    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, r)
+    return r
+end
+local function rowLabel(row, text, w)
+    return mk("TextLabel", {
+        Size = UDim2.new(1, w or -60, 0, 18), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1,
+        Text = text, TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = UI.text,
+    }, row)
+end
+
+local function addHeader(text)
+    local l = mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = text,
+        TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamBold, TextSize = 13,
     }, list)
-    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
-    return b
+    themeAccent(l, "TextColor3")
+end
+
+local function addNote(text, h)
+    mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, h or 30), BackgroundTransparency = 1, Text = text, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = UI.sub,
+    }, list)
 end
 
 local function addToggle(label, tbl, key)
-    local b = rowButton()
-    local function refresh()
-        b.Text = label .. ": " .. (tbl[key] and "ON" or "OFF")
-        b.BackgroundColor3 = tbl[key] and UI.on or UI.row
+    local row = rowBase(32)
+    local lbl = rowLabel(row, label)
+    lbl.Position = UDim2.new(0, 10, 0.5, -9)
+    local pill = mk("Frame", { Size = UDim2.fromOffset(38, 20), Position = UDim2.new(1, -48, 0.5, -10), BorderSizePixel = 0 }, row)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, pill)
+    local knob = mk("Frame", { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, pill)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+    local btn = mk("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "" }, row)
+    local function refresh(animate)
+        local on = tbl[key]
+        local pos = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
+        local col = on and UI.accent or UI.off
+        if animate then tween(knob, { Position = pos }) tween(pill, { BackgroundColor3 = col })
+        else knob.Position, pill.BackgroundColor3 = pos, col end
     end
-    refresh()
-    track(b.MouseButton1Click:Connect(function() tbl[key] = not tbl[key] refresh() markDirty() end))
+    refresh(false)
+    refreshers[#refreshers + 1] = function() refresh(false) end
+    track(btn.MouseButton1Click:Connect(function() tbl[key] = not tbl[key] refresh(true) markDirty() end))
 end
 
-local function addCycle(label, tbl, key, options)
-    local b = rowButton()
-    local function refresh() b.Text = label .. ": " .. tostring(tbl[key]) end
+local function addCycle(label, tbl, key, options, onChange)
+    local row = rowBase(32)
+    local lbl = rowLabel(row, label, -140)
+    lbl.Position = UDim2.new(0, 10, 0.5, -9)
+    local btn = mk("TextButton", {
+        Size = UDim2.fromOffset(122, 22), Position = UDim2.new(1, -130, 0.5, -11), BackgroundColor3 = UI.off,
+        BorderSizePixel = 0, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = UI.text,
+    }, row)
+    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
+    local function refresh() btn.Text = "<  " .. tostring(tbl[key]) .. "  >" end
     refresh()
-    track(b.MouseButton1Click:Connect(function()
+    refreshers[#refreshers + 1] = refresh
+    track(btn.MouseButton1Click:Connect(function()
         local idx = table.find(options, tbl[key]) or 0
         tbl[key] = options[idx % #options + 1]
         refresh() markDirty()
+        if onChange then onChange(tbl[key]) end
     end))
 end
 
 local function addSlider(label, tbl, key, min, max, step)
-    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = UI.row, BorderSizePixel = 0 }, list)
-    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, row)
-    local txt = mk("TextLabel", {
-        Size = UDim2.new(1, -8, 0, 18), Position = UDim2.fromOffset(6, 2), BackgroundTransparency = 1,
-        TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = UI.text,
+    local row = rowBase(46)
+    local lbl = rowLabel(row, label, -80)
+    lbl.Position = UDim2.fromOffset(10, 5)
+    local val = mk("TextLabel", {
+        Size = UDim2.fromOffset(64, 18), Position = UDim2.new(1, -74, 0, 5), BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Right, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = UI.text,
     }, row)
     local bar = mk("Frame", {
-        Size = UDim2.new(1, -12, 0, 6), Position = UDim2.new(0, 6, 0, 26),
-        BackgroundColor3 = Color3.fromRGB(20, 22, 28), BorderSizePixel = 0,
+        Size = UDim2.new(1, -24, 0, 6), Position = UDim2.new(0, 12, 0, 32), BackgroundColor3 = UI.off, BorderSizePixel = 0,
     }, row)
-    local fill = mk("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = UI.accent, BorderSizePixel = 0 }, bar)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
+    local fill = mk("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0 }, bar)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+    themeAccent(fill, "BackgroundColor3")
+    local knob = mk("Frame", { Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 }, bar)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
     local function set(v)
         v = math.clamp(math.round(v / step) * step, min, max)
         v = tonumber(("%.4f"):format(v))
         tbl[key] = v
-        fill.Size = UDim2.fromScale((v - min) / (max - min), 1)
-        txt.Text = label .. ": " .. tostring(v)
+        local f = (v - min) / (max - min)
+        fill.Size = UDim2.fromScale(f, 1)
+        knob.Position = UDim2.new(f, -7, 0.5, -7)
+        val.Text = tostring(v)
     end
     set(tbl[key])
     local function fromInput(input)
@@ -584,12 +692,19 @@ local function addSlider(label, tbl, key, min, max, step)
     end))
 end
 
-addNote("Drawing: " .. (HAS_DRAWING and "yes" or "NO (only chams work)")
-    .. " | mousemoverel: " .. (HAS_MOUSEMOVE and "yes" or "no")
-    .. " | save: " .. (HAS_FS and "yes" or "no"))
+local function addButton(text, color, onClick)
+    local b = mk("TextButton", {
+        Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = color, BorderSizePixel = 0,
+        Text = text, Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = Color3.new(1, 1, 1),
+    }, list)
+    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+    track(b.MouseButton1Click:Connect(onClick))
+end
 
-addHeader("ESP")
-addToggle("ESP", Config.ESP, "Enabled")
+-- ESP tab
+list = tabs.ESP.Page
+addToggle("ESP master switch", Config.ESP, "Enabled")
+addHeader("Draw")
 addToggle("Box", Config.ESP, "Box")
 addToggle("Name", Config.ESP, "Name")
 addToggle("Health bar", Config.ESP, "Health")
@@ -598,25 +713,96 @@ addToggle("Tracer", Config.ESP, "Tracer")
 addCycle("Tracer from", Config.ESP, "TracerOrigin", { "Bottom", "Center", "Mouse" })
 addToggle("Skeleton", Config.ESP, "Skeleton")
 addToggle("Chams", Config.ESP, "Chams")
+addHeader("Filter")
 addToggle("Hide teammates", Config.ESP, "TeamCheck")
 addSlider("Max distance", Config.ESP, "MaxDistance", 100, 5000, 50)
 addSlider("Text size", Config.ESP, "TextSize", 10, 20, 1)
 
-addHeader("Aim")
+-- Aim tab
+list = tabs.Aim.Page
+addNote("Switch on Aim assist, then hold the key below. Default is right mouse button. Touch: hold the AIM button.", 42)
 addToggle("Aim assist", Config.Aim, "Enabled")
-addCycle("Mode", Config.Aim, "Mode", { "Camera", "Mouse" })
 addCycle("Hold key", Config.Aim, "Key", { "MouseButton2", "MouseButton1", "E", "Q", "LeftShift", "LeftAlt" })
+addCycle("Mode", Config.Aim, "Mode", { "Camera", "Mouse" })
 addCycle("Aim part", Config.Aim, "AimPart", { "Head", "Torso", "Root" })
+addHeader("Targeting")
 addToggle("Skip teammates", Config.Aim, "TeamCheck")
 addToggle("Wall check", Config.Aim, "WallCheck")
 addToggle("Sticky target", Config.Aim, "Sticky")
 addToggle("Show FOV circle", Config.Aim, "ShowFov")
 addSlider("FOV radius (px)", Config.Aim, "Fov", 20, 600, 5)
-addSlider("Smoothing", Config.Aim, "Smoothing", 0.01, 1, 0.01)
 addSlider("Max distance", Config.Aim, "MaxDistance", 50, 3000, 50)
-addSlider("Projectile speed (0=off)", Config.Aim, "Prediction", 0, 1000, 10)
+addHeader("Feel")
+addSlider("Smoothing", Config.Aim, "Smoothing", 0.01, 1, 0.01)
 addSlider("Mouse scale", Config.Aim, "MouseScale", 0.1, 3, 0.05)
-addNote("Smoothing, mouse scale and projectile speed are uncalibrated. Tune per game.")
+addSlider("Projectile speed (0 = off)", Config.Aim, "Prediction", 0, 1000, 10)
+addNote("Smoothing, mouse scale and projectile speed are uncalibrated. Tune per game.", 30)
+
+-- Settings tab
+list = tabs.Settings.Page
+addNote("Drawing: " .. (HAS_DRAWING and "yes" or "NO (only chams work)")
+    .. "\nmousemoverel: " .. (HAS_MOUSEMOVE and "yes" or "no")
+    .. "\nSave file: " .. (HAS_FS and "yes" or "no"), 44)
+addCycle("Accent color", Config.Misc, "Accent", ACCENT_NAMES, applyAccent)
+addCycle("Menu key", Config.Misc, "MenuKey", { "RightShift", "Insert", "RightControl", "Delete", "M" })
+addSlider("Drawing Y offset", Config.Misc, "InsetY", 0, 60, 1)
+addButton("Unload script", Color3.fromRGB(170, 50, 60), function()
+    if env.__EspAim and env.__EspAim.Unload then env.__EspAim.Unload() end
+end)
+
+selectTab("Aim")
+applyAccent(Config.Misc.Accent)
+
+-- quick bar: always-visible status and one-tap switches
+local quick = mk("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8), Size = UDim2.fromOffset(0, 30),
+    AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
+}, gui)
+mk("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+    HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, quick)
+local function chip(text)
+    local b = mk("TextButton", {
+        Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = UI.bar,
+        BackgroundTransparency = 0.08, BorderSizePixel = 0, AutoButtonColor = false, Text = text,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = UI.text,
+    }, quick)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, b)
+    local st = mk("UIStroke", { Thickness = 1.5, Transparency = 0.15, Color = UI.off }, b)
+    return b, st
+end
+local aimChip, aimStroke = chip("AIM  OFF")
+local espChip, espStroke = chip("ESP  ON")
+local menuChip = chip("MENU")
+
+track(aimChip.MouseButton1Click:Connect(function()
+    Config.Aim.Enabled = not Config.Aim.Enabled refreshAll() markDirty()
+end))
+track(espChip.MouseButton1Click:Connect(function()
+    Config.ESP.Enabled = not Config.ESP.Enabled refreshAll() markDirty()
+end))
+track(menuChip.MouseButton1Click:Connect(function() win.Visible = not win.Visible end))
+
+track(RunService.RenderStepped:Connect(function()
+    local a = Config.Aim
+    local text, col
+    if not a.Enabled then
+        text, col = "AIM  OFF", UI.off
+    elseif aim.Target then
+        text, col = "AIM  LOCK: " .. aim.Target.DisplayName, Theme.Target
+    elseif holding or touchHold then
+        text, col = "AIM  SEARCHING", UI.accent
+    else
+        text, col = "AIM  ON  (hold " .. a.Key .. ")", UI.accent
+    end
+    if aimChip.Text ~= text then aimChip.Text = text end
+    aimStroke.Color = col
+    local etext = Config.ESP.Enabled and "ESP  ON" or "ESP  OFF"
+    if espChip.Text ~= etext then espChip.Text = etext end
+    espStroke.Color = Config.ESP.Enabled and UI.accent or UI.off
+end))
 
 ---------------------------------------------------------------- touch buttons
 if UserInputService.TouchEnabled then
@@ -682,7 +868,7 @@ env.__EspAim = { Unload = Unload, Config = Config }
 
 pcall(function()
     StarterGui:SetCore("SendNotification", {
-        Title = "EspAim v2",
+        Title = "EspAim v3",
         Text = "Loaded. Drawing: " .. tostring(HAS_DRAWING) .. ", mousemoverel: " .. tostring(HAS_MOUSEMOVE),
         Duration = 6,
     })
